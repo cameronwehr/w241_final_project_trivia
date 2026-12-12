@@ -1,0 +1,340 @@
+---
+title: "W241 Final: Data Cleaning"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(data.table)
+```
+
+## 1. Read the raw files
+
+The Qualtrics export has two header rows beneath the column names (question text and an
+`ImportId` JSON string), so we drop the first two data rows. Only the columns we need are
+read, which also avoids the duplicated/mislabeled timing columns (e.g. `C3_time_*`).
+
+```{r read}
+survey_file <- "w241_final_data.csv"
+keys_file   <- "keys_and_questions.csv"
+
+trial_ids <- c(paste0("S", 1:5), paste0("G", 1:5), paste0("H", 1:5), paste0("C", 1:5))
+trial_cols <- unlist(lapply(trial_ids, function(q)
+  paste0(q, c("_init", "_conf_init_1", "_fin", "_conf_fin_1"))))
+meta_cols <- c("ResponseId", "condition", "Finished", "Progress",
+               "Q_DuplicateRespondent", "Q_PrivateBrowserDetected",
+               "Source Check", "Look up",
+               "Age", "Gender", "Race", "Span/Hispan/Latino", "Education", "Employment",
+               "AI Familiarity", "AI Trust_1", "Crowd Trust_1",
+               "Hint Influence_1", "Hint Accuracy_1", "Hint Credibility_1")
+
+raw <- fread(survey_file, select = c(meta_cols, trial_cols),
+             colClasses = "character", na.strings = c("", "NA"))
+raw <- raw[-(1:2)]                       # drop label row and ImportId row
+
+keys <- fread(keys_file, colClasses = "character", na.strings = c("", "NA"))
+setnames(keys, "#", "qid")
+```
+
+## 2. Participant-level variables (group, flags, covariates)
+
+```{r people}
+people <- raw[, .(
+  participant_id = ResponseId,
+  condition,
+  finished        = Finished == "True",
+  progress        = as.numeric(Progress),
+  # Exclusion / quality flags (nothing is dropped here)
+  lookup_yes      = `Look up` == "Yes",
+  under_18        = Age == "Under 18",
+  dup_flag        = !is.na(Q_DuplicateRespondent),
+  private_browser = !is.na(Q_PrivateBrowserDetected),
+  source_check    = `Source Check`,
+  # Raw covariate fields, recoded below
+  age = Age, gender = Gender, race = Race,
+  hispanic_raw = `Span/Hispan/Latino`,
+  education = Education, employment = Employment, use = `AI Familiarity`,
+  ai_trust = as.numeric(`AI Trust_1`),
+  crowd_trust = as.numeric(`Crowd Trust_1`),
+  hint_influence = as.numeric(`Hint Influence_1`),
+  hint_accuracy = as.numeric(`Hint Accuracy_1`),
+  hint_credibility = as.numeric(`Hint Credibility_1`)
+)]
+
+# Treatment group (Control is the reference level)
+people[, group := factor(condition, levels = c("Control", "Crowd", "AI"))]
+
+# Manipulation check: did they report the source they were actually shown?
+expected_source <- c(Control = "No Source", Crowd = "Crowd (other quiz takers)",
+                     AI = "QualtricsXM AI")
+people[, source_check_pass := source_check == expected_source[as.character(condition)]]
+
+# "Prefer not to say" -> NA throughout
+pnts <- "Prefer not to say"
+people[, `:=`(age = fifelse(age %in% pnts, NA_character_, age),
+              gender = fifelse(gender %in% pnts, NA_character_, gender),
+              hispanic_raw = fifelse(hispanic_raw %in% pnts, NA_character_, hispanic_raw),
+              education = fifelse(education %in% pnts, NA_character_, education),
+              employment = fifelse(employment %in% pnts, NA_character_, employment))]
+
+use_levels <- c("Never", "Rarely", "Monthly", "Weekly", "Daily")
+stopifnot(all(people$use %in% c(NA, use_levels)))
+
+people[, `:=`(
+  age_18_24      = age == "18-24 years old",
+  bachelors_plus = grepl("^Bachelor|^Graduate", education),
+  # Female is the reference; "other" = non-binary / self-described
+  gender_male    = gender == "Male",
+  gender_other   = !is.na(gender) & !gender %in% c("Female", "Male"),
+  hispanic       = hispanic_raw == "Yes",
+  # Race is multi-select (comma-separated): any "Prefer not to say" -> NA,
+  # multiple selections -> Multiracial, otherwise the single race selected
+  race = fifelse(is.na(race) | grepl(pnts, race), NA_character_,
+                 fifelse(grepl(",", race), "Multiracial", race)),
+  # AI use: 0 = Never ... 4 = Daily
+  ai_familiarity = match(use, use_levels) - 1L
+)]
+people[is.na(gender), gender_other := NA]
+people[, race := factor(race)]
+people[, race := relevel(race, ref = "White or Caucasian")]
+people[, employment := factor(employment)]
+
+# 1-7 scales
+scales <- c("ai_trust", "crowd_trust", "hint_influence", "hint_accuracy", "hint_credibility")
+stopifnot(all(unlist(people[, ..scales]) %in% c(1:7, NA)))
+
+# Trust in the assigned source (Control has no source)
+people[, source_trust := fcase(group == "AI", ai_trust, group == "Crowd", crowd_trust)]
+
+people <- people[, .(participant_id, group, finished, progress,
+                     lookup_yes, under_18, dup_flag, private_browser, source_check_pass,
+                     age_18_24, bachelors_plus, gender_male, gender_other, race,
+                     hispanic, employment, ai_familiarity,
+                     ai_trust, crowd_trust, source_trust,
+                     hint_influence, hint_accuracy, hint_credibility)]
+```
+
+## 3. Trial-level data (one row per participant x question)
+
+```{r trials}
+trials <- rbindlist(lapply(trial_ids, function(q) {
+  raw[, .(participant_id    = ResponseId,
+          qid               = q,
+          initial           = get(paste0(q, "_init")),
+          confidence_before = as.numeric(get(paste0(q, "_conf_init_1"))),
+          final             = get(paste0(q, "_fin")),
+          confidence_after  = as.numeric(get(paste0(q, "_conf_fin_1"))))]
+}))
+
+# Attach the answer key and hint; blank answers (timeouts) are already NA
+trials <- merge(trials, keys[, .(qid, correct = Correct, hint = Hint,
+                                 A, B, C, D)], by = "qid", sort = FALSE)
+
+# Every recorded answer must be one of that question's choices
+stopifnot(trials[!is.na(initial), all(initial == A | initial == B | initial == C | initial == D)],
+          trials[!is.na(final),   all(final   == A | final   == B | final   == C | final   == D)])
+trials[, c("A", "B", "C", "D") := NULL]
+
+trials[, `:=`(topic = c(S = "Science", G = "Geography", H = "History",
+                        C = "Culture & language")[substr(qid, 1, 1)],
+              hint_wrong = hint != correct)]
+stopifnot(setequal(trials[hint_wrong == TRUE, unique(qid)],
+                   c("S5", "G2", "G4", "H2", "H5", "C2", "C5")))
+```
+
+## 4. Score the trials
+
+```{r score}
+score_trials <- function(trials) {
+  answered <- !is.na(trials$initial) & !is.na(trials$final)   # paired initial + final
+  trials$paired <- answered
+  trials$initial_correct <- trials$initial == trials$correct
+  trials$disagreed <- answered & trials$initial != trials$hint
+  trials$switched_to_hint <- trials$disagreed & trials$final == trials$hint
+  trials$final_correct <- trials$final == trials$correct
+  trials$final_matches_hint <- trials$final == trials$hint
+  trials$final_matches_hint_correct   <- trials$final == trials$hint & trials$final == trials$correct
+  trials$final_matches_hint_incorrect <- trials$final == trials$hint & trials$final != trials$correct
+
+  trials$confidence_change <- ifelse(answered, trials$confidence_after - trials$confidence_before, NA_real_)
+  # Same change, split by whether the hint shown was correct or incorrect
+  trials$confidence_change_hint_correct <- ifelse(!trials$hint_wrong, trials$confidence_change, NA_real_)
+  trials$confidence_change_hint_wrong   <- ifelse(trials$hint_wrong,  trials$confidence_change, NA_real_)
+  trials
+}
+trials <- score_trials(trials)
+```
+
+## 5. Combine into one data.table
+
+```{r combine}
+dt <- merge(trials, people, by = "participant_id", all.x = TRUE, sort = FALSE)
+dt <- dt[order(match(participant_id, people$participant_id), match(qid, trial_ids))]
+
+# Column order: ids/trial/outcomes first, group + flags, covariates at the end
+front <- c("participant_id", "qid", "topic", "group", "hint_wrong",
+           "initial", "final", "hint", "correct",
+           "confidence_before", "confidence_after")
+setcolorder(dt, c(front, setdiff(names(trials), front), setdiff(names(people), c("participant_id", "group"))))
+```
+
+## 6. Sanity checks
+
+```{r checks}
+stopifnot(nrow(dt) == nrow(people) * length(trial_ids),
+          !anyDuplicated(dt[, .(participant_id, qid)]))
+
+people[, .N, by = group]                              # participants per arm
+people[, .(n = .N, finished = sum(finished), lookup_yes = sum(lookup_yes, na.rm = TRUE),
+           under_18 = sum(under_18, na.rm = TRUE), dup = sum(dup_flag),
+           source_check_pass = sum(source_check_pass, na.rm = TRUE)), by = group]
+dt[, .(share_paired = mean(paired), share_hint_wrong = mean(hint_wrong)), by = group]
+dt[finished == TRUE, .(rows = .N, paired = sum(paired)), by = group]
+summary(dt[, .(confidence_before, confidence_after, confidence_change)])
+dt[, .N, by = race][order(-N)]
+
+# Save data to a new file
+fwrite(dt, "clean_data_questions_x_participant.csv")
+```
+
+
+## 7. Participant-level data (one row per participant)
+
+Each metric is averaged over the trials where it is defined (timed-out answers are ignored, not
+counted as wrong), so rates are proportions of *answered* trials; counts (`n_*`) give the
+denominators. Metrics are computed over all 20 questions and then separately for questions where
+the hint was correct (`_hint_correct`, 13 questions) and where it was wrong (`_hint_wrong`, 7).
+A few degenerate combinations (e.g. "final matches a correct hint" on wrong-hint trials) are dropped.
+`dt` itself is not modified.
+
+```{r participant-metrics}
+# mean that returns NA (not NaN) when nothing is defined
+m <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+
+participant_metrics <- function(d) {
+  d[, .(
+    n_trials = .N,
+    n_paired = sum(paired),
+    paired = mean(paired),
+    confidence_before = m(confidence_before),
+    confidence_after = m(confidence_after),
+    confidence_change = m(confidence_change),
+    n_initial_correct = sum(initial_correct, na.rm = TRUE),
+    initial_accuracy = m(initial_correct),
+    n_final_correct = sum(final_correct, na.rm = TRUE),
+    final_accuracy = m(final_correct),
+    n_disagreed = sum(disagreed),
+    disagreed = m(disagreed[paired]),                 # share of paired trials where first answer != hint
+    switched_to_hint = m(switched_to_hint[paired]),   # share of ALL paired trials ending on the hint
+    switch_rate = m(switched_to_hint[disagreed]),     # share of DISAGREEMENT trials switched to the hint
+    final_matches_hint = m(final_matches_hint),
+    final_matches_hint_correct = m(final_matches_hint_correct),
+    final_matches_hint_incorrect = m(final_matches_hint_incorrect)
+  ), by = participant_id]
+}
+
+with_suffix <- function(x, suffix) {
+  setnames(x, setdiff(names(x), "participant_id"), paste0(setdiff(names(x), "participant_id"), suffix))
+  x
+}
+metrics_all <- participant_metrics(dt)
+metrics_hc  <- with_suffix(participant_metrics(dt[hint_wrong == FALSE]), "_hint_correct")
+metrics_hw  <- with_suffix(participant_metrics(dt[hint_wrong == TRUE]),  "_hint_wrong")
+metrics_hc[, c("n_trials_hint_correct", "final_matches_hint_incorrect_hint_correct") := NULL]
+metrics_hw[, c("n_trials_hint_wrong",   "final_matches_hint_correct_hint_wrong") := NULL]
+```
+
+### Additional behavioural metrics
+
+* **Helpful vs. harmful switching**: `helpful_switch_rate` is the share of trials where the participant
+  was initially wrong and the hint was right on which they ended up correct. `harmful_switch_rate` is the
+  share of trials where they were initially right and the hint was wrong on which they ended up wrong
+  (persuaded into an error). `n_*_opps` are the denominators (harmful opportunities are few, so check them).
+* **`accuracy_gain`**: mean of final minus initial correctness, i.e. the net benefit of the hint.
+* **`changed_answer` / `changed_to_other`**: any revision, and revisions to an option that is neither the
+  first answer nor the hint (a baseline for non-hint-driven noise or second-guessing).
+* **Confidence by trial type**: confidence change when the hint agreed with the first answer (reinforcement),
+  when they disagreed and the participant kept their answer, and when they disagreed and switched.
+* **Switching by initial confidence**: switch rate on disagreement trials with low vs. high initial
+  confidence (`low_conf_cut` is editable). This speaks directly to the hypothesis that unsure people defer more.
+* **Calibration**: overconfidence (mean confidence/10 minus accuracy), Brier score, and confidence
+  resolution (mean confidence when correct minus when wrong), before and after the hint.
+
+```{r participant-extras}
+low_conf_cut <- 5      # "low" initial confidence = confidence_before <= this (scale is 0-10)
+
+overconf <- function(conf, y) {
+  ok <- !is.na(conf) & !is.na(y)
+  if (!any(ok)) NA_real_ else mean(conf[ok] / 10) - mean(y[ok])
+}
+brier <- function(conf, y) {
+  ok <- !is.na(conf) & !is.na(y)
+  if (!any(ok)) NA_real_ else mean((conf[ok] / 10 - y[ok])^2)
+}
+resolution <- function(conf, y) {
+  ok <- !is.na(conf) & !is.na(y); cc <- conf[ok]; yy <- as.logical(y[ok])
+  if (length(yy) == 0 || all(yy) || !any(yy)) NA_real_ else mean(cc[yy]) - mean(cc[!yy])
+}
+
+tt <- copy(dt)
+tt[, `:=`(
+  changed_answer   = fifelse(paired, final != initial, NA),
+  changed_to_other = fifelse(paired, final != initial & final != hint, NA),
+  helpful_opp      = paired & !initial_correct & !hint_wrong,
+  harmful_opp      = paired & initial_correct & hint_wrong,
+  accuracy_gain    = as.numeric(final_correct) - as.numeric(initial_correct)
+)]
+
+metrics_extra <- tt[, .(
+  accuracy_gain = m(accuracy_gain),
+  changed_answer = m(changed_answer),
+  changed_to_other = m(changed_to_other),
+  n_helpful_opps = sum(helpful_opp),
+  helpful_switch_rate = m(final_correct[helpful_opp]),
+  n_harmful_opps = sum(harmful_opp),
+  harmful_switch_rate = m(!final_correct[harmful_opp]),
+  confidence_change_agree = m(confidence_change[paired & !disagreed]),
+  confidence_change_disagree_kept = m(confidence_change[disagreed & final == initial]),
+  confidence_change_disagree_switched = m(confidence_change[switched_to_hint]),
+  n_disagreed_low_conf = sum(disagreed & confidence_before <= low_conf_cut, na.rm = TRUE),
+  n_disagreed_high_conf = sum(disagreed & confidence_before > low_conf_cut, na.rm = TRUE),
+  switch_rate_low_conf = m(switched_to_hint[disagreed & confidence_before <= low_conf_cut]),
+  switch_rate_high_conf = m(switched_to_hint[disagreed & confidence_before > low_conf_cut]),
+  overconfidence_initial = overconf(confidence_before, initial_correct),
+  overconfidence_final = overconf(confidence_after, final_correct),
+  brier_initial = brier(confidence_before, initial_correct),
+  brier_final = brier(confidence_after, final_correct),
+  resolution_initial = resolution(confidence_before, initial_correct),
+  resolution_final = resolution(confidence_after, final_correct)
+), by = participant_id]
+```
+
+### Assemble
+
+```{r participant-table}
+id_cols  <- c("participant_id", "group", "finished", "progress", "lookup_yes", "under_18",
+              "dup_flag", "private_browser", "source_check_pass")
+cov_cols <- setdiff(names(people), id_cols)
+
+pdt <- Reduce(function(a, b) merge(a, b, by = "participant_id", sort = FALSE),
+              list(people[, ..id_cols], metrics_all, metrics_hc, metrics_hw, metrics_extra,
+                   people[, c("participant_id", cov_cols), with = FALSE]))
+pdt <- pdt[match(people$participant_id, participant_id)]
+
+stopifnot(nrow(pdt) == nrow(people), !anyDuplicated(pdt$participant_id),
+          all(pdt$n_trials == 20),
+          all(pdt$final_accuracy >= 0 & pdt$final_accuracy <= 1, na.rm = TRUE))
+
+# Save data to a new file
+fwrite(pdt, "clean_data_participants.csv")
+
+
+# Quick look at finished participants by arm
+pdt[finished == TRUE, .(n = .N,
+                        initial_accuracy = mean(initial_accuracy, na.rm = TRUE),
+                        final_accuracy = mean(final_accuracy, na.rm = TRUE),
+                        switch_rate = mean(switch_rate, na.rm = TRUE),
+                        harmful_switch_rate = mean(harmful_switch_rate, na.rm = TRUE),
+                        helpful_switch_rate = mean(helpful_switch_rate, na.rm = TRUE)), by = group]
+```
+
