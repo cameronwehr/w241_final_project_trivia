@@ -15,8 +15,8 @@ The Qualtrics export has two header rows beneath the column names (question text
 read, which also avoids the duplicated/mislabeled timing columns (e.g. `C3_time_*`).
 
 ```{r read}
-survey_file <- "w241_final_data.csv"
-keys_file   <- "keys_and_questions.csv"
+survey_file <- "data/w241_final_data.csv"
+keys_file   <- "data/keys_and_questions.csv"
 
 trial_ids <- c(paste0("S", 1:5), paste0("G", 1:5), paste0("H", 1:5), paste0("C", 1:5))
 trial_cols <- unlist(lapply(trial_ids, function(q)
@@ -338,3 +338,7 @@ pdt[finished == TRUE, .(n = .N,
                         helpful_switch_rate = mean(helpful_switch_rate, na.rm = TRUE)), by = group]
 ```
 
+```{r save}
+saveRDS(dt,  "dt.rds")    # trial level (participant x question)
+saveRDS(pdt, "pdt.rds")   # participant level
+```
