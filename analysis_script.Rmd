@@ -1,0 +1,678 @@
+---
+title: "W241 Final: Analysis"
+output:
+  pdf_document: 
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 10, fig.height = 5)
+library(data.table)
+library(sandwich)
+library(lmtest)
+library(AER)
+library(ggplot2)
+library(patchwork)
+
+theme_set(theme_minimal(base_size = 12))
+group_cols <- c(Control = "grey55", Crowd = "#E69F00", AI = "#0072B2")
+set.seed(241)
+```
+
+# 0. Data, analysis sample, helpers
+
+Inputs are the two tables saved by `generate_clean_data.Rmd` (`data/clean_data_questions_x_participant.rds` trial level, `data/clean_data_participants.rds` participant level).
+
+```{r load}
+dt  <- readRDS("data/clean_data_questions_x_participant.rds")
+pdt <- readRDS("data/clean_data_participants.rds")
+
+trial_ids <- c(paste0("S", 1:5), paste0("G", 1:5), paste0("H", 1:5), paste0("C", 1:5))
+dt[, qpos := match(qid, trial_ids)]    # Qualtrics survey is a fixed question order (S -> G -> H -> C)
+
+# Primary analysis sample (intent-to-treat among finishers): no minors (if excluding, add lookup_yes == FALSE to filter)
+# Source-check failures are NOT excluded (post-treatment); see the per-protocol section.
+keep <- pdt[finished == TRUE & under_18 == FALSE, participant_id] #lookup_yes == FALSE & 
+an   <- pdt[participant_id %in% keep]
+adt  <- dt[participant_id %in% keep]
+an[, trust_diff := ai_trust - crowd_trust]
+
+an[, .N, by = group]
+```
+
+```{r helpers}
+# HC2 robust vcov; falls back to HC1 if any observation has leverage 1 (HC2 is undefined then,
+# which happens with rare binary covariates in the Lin-adjusted model)
+hc2 <- function(x) if (max(hatvalues(x)) > 1 - 1e-8) vcovHC(x, type = "HC1") else vcovHC(x, type = "HC2")
+
+# Arm contrasts from any lm that has group main effects (Control = reference), HC2 robust SEs
+contrast_table <- function(fit) {
+  b <- coef(fit)
+  V <- hc2(fit)
+  df <- df.residual(fit)
+  L <- matrix(0, 3, length(b), dimnames = list(c("Crowd - Control", "AI - Control", "AI - Crowd"), names(b)))
+  
+  L["Crowd - Control", "groupCrowd"] <- 1
+  L["AI - Control", "groupAI"] <- 1
+  L["AI - Crowd", c("groupCrowd", "groupAI")] <- c(-1, 1)
+  
+  est <- drop(L %*% b)
+  se <- sqrt(diag(L %*% V %*% t(L)))
+  data.table(contrast = rownames(L), estimate = est, se = se,
+             ci_low = est - qt(.975, df) * se, ci_high = est + qt(.975, df) * se,
+             p = 2 * pt(-abs(est / se), df))
+}
+
+# Robust joint Wald F test that a set of coefficients (regex) is zero
+wald_p <- function(fit, pattern) {
+  idx <- grep(pattern, names(coef(fit)))
+  b <- coef(fit)[idx]
+  V <- hc2(fit)[idx, idx, drop = FALSE]
+  pf(drop(t(b) %*% solve(V) %*% b) / length(idx), length(idx), df.residual(fit), lower.tail = FALSE)
+}
+
+# One outcome: lm(y ~ group), or the Lin (2013) adjusted estimator with centred, interacted covariates
+run_outcome <- function(y, data, covs = NULL) {
+  d <- copy(data)[, yy := get(y)]
+  if (!is.null(covs)) {
+    d <- d[complete.cases(d[, c("yy", covs), with = FALSE])]
+    d[, (covs) := lapply(.SD, function(x) { 
+      x <- as.numeric(x)
+      x - mean(x)
+      }
+    ), .SDcols = covs]
+    f <- as.formula(paste("yy ~ group * (", paste(covs, collapse = " + "), ")"))
+  } else {
+    d <- d[!is.na(yy)]
+    f <- yy ~ group
+  }
+  fit <- lm(f, d)
+  list(fit = fit, n = nobs(fit), omnibus = wald_p(fit, "^group(Crowd|AI)$"),
+       control_mean = d[group == "Control", mean(yy)], tab = contrast_table(fit))
+}
+
+effects_table <- function(outcomes, data, covs = NULL) {
+  out <- rbindlist(lapply(outcomes, function(y) {
+    r <- run_outcome(y, data, covs)
+    r$tab[, `:=`(outcome = y, n = r$n, control_mean = r$control_mean, omnibus_p = r$omnibus)]
+  }))
+  out[, p_holm := p.adjust(p, "holm"), by = contrast]   # Holm across the outcomes in this family
+  setcolorder(out, c("outcome", "contrast"))
+  out[]
+}
+
+# Randomization-inference p-values for difference in means
+ri_test <- function(y, data, B = 5000) {
+  d <- data[!is.na(get(y)), .(y = get(y), g = as.character(group))]
+  stat <- function(g) { mu <- tapply(d$y, g, mean)
+    c(`Crowd - Control` = mu[["Crowd"]] - mu[["Control"]],
+      `AI - Control` = mu[["AI"]] - mu[["Control"]], `AI - Crowd` = mu[["AI"]] - mu[["Crowd"]]) }
+  obs <- stat(d$g)
+  perm <- replicate(B, stat(sample(d$g)))
+  data.table(outcome = y, contrast = names(obs), diff = obs, p_ri = rowMeans(abs(perm) >= abs(obs) - 1e-12))
+}
+
+mean_ci <- function(x) {
+  x <- x[!is.na(x)]
+  n <- length(x)
+  se <- sd(x) / sqrt(n)
+  list(n = n, mean = mean(x), sd = sd(x), lo = mean(x) - qt(.975, n - 1) * se, hi = mean(x) + qt(.975, n - 1) * se) 
+  }
+
+wilson <- function(x, n, z = 1.96) {
+  p <- x / n
+  d <- 1 + z^2 / n
+  list(p = p, lo = (p + z^2 / (2 * n) - z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2))) / d,
+       hi = (p + z^2 / (2 * n) + z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2))) / d) 
+  }
+```
+
+## 0.1 Randomization balance and manipulation check
+
+```{r balance}
+bal_vars <- c("age_18_24", "bachelors_plus", "gender_male",
+              "gender_other", "hispanic", "ai_familiarity")
+
+balance <- rbindlist(lapply(bal_vars, function(v) {
+  d <- an[!is.na(get(v))]
+  d[, x := as.numeric(get(v))]
+
+  means <- d[, .(mean = mean(x)), by = group]
+
+  data.table(
+    variable = v,
+    Control = means[group == "Control", mean],
+    Crowd = means[group == "Crowd", mean],
+    AI = means[group == "AI", mean],
+    p_equal = anova(lm(x ~ group, data = d))$`Pr(>F)`[1]
+  )
+}))
+balance
+
+# Joint test: do the covariates jointly predict assignment to each arm vs Control?
+# Crowd vs Control
+d_crowd <- an[group %in% c("Control", "Crowd")]
+d_crowd[, treated := as.numeric(group == "Crowd")]
+d_crowd <- na.omit(d_crowd[, c("treated", bal_vars), with = FALSE])
+
+m1_crowd <- lm(treated ~ ., data = d_crowd[, c("treated", bal_vars), with = FALSE])
+m0_crowd <- lm(treated ~ 1, data = d_crowd)
+
+p_crowd <- anova(m0_crowd, m1_crowd)$`Pr(>F)`[2]
+
+
+# AI vs Control
+d_ai <- an[group %in% c("Control", "AI")]
+d_ai[, treated := as.numeric(group == "AI")]
+d_ai <- na.omit(d_ai[, c("treated", bal_vars), with = FALSE])
+
+m1_ai <- lm(treated ~ ., data = d_ai[, c("treated", bal_vars), with = FALSE])
+m0_ai <- lm(treated ~ 1, data = d_ai)
+
+p_ai <- anova(m0_ai, m1_ai)$`Pr(>F)`[2]
+
+
+# Results
+joint_balance <- data.table(
+  arm = c("Crowd", "AI"),
+  n = c(nrow(d_crowd), nrow(d_ai)),
+  joint_F_p = c(p_crowd, p_ai)
+)
+
+joint_balance
+
+# Manipulation check: share who correctly recalled the source they were shown
+an[, .(n = .N, recalled_correctly = mean(source_check_pass, na.rm = TRUE)), by = group]
+
+# Did post-quiz trust differ by arm? (if so, trust is post-treatment and only exploratory as a moderator)
+trust_tests <- data.table(
+  variable = c("ai_trust", "crowd_trust", "ai_familiarity"),
+  p_by_arm = c(
+    anova(lm(ai_trust ~ group, data = an))$`Pr(>F)`[1],
+    anova(lm(crowd_trust ~ group, data = an))$`Pr(>F)`[1],
+    anova(lm(ai_familiarity ~ group, data = an))$`Pr(>F)`[1]
+  )
+)
+
+trust_tests
+```
+
+# 1. Participant-level treatment effects
+
+Primary outcomes: `switch_rate`, `confidence_change`, `confidence_change_hint_wrong`, `final_accuracy`.
+Contrasts are Crowd-Control, AI-Control and AI-Crowd (HC2 robust SEs); `p_holm` adjusts across the four outcomes.
+
+```{r q1-main}
+primary <- c("switch_rate", "confidence_change", "confidence_change_hint_wrong", "final_accuracy")
+
+# Descriptives by arm
+an[, c(list(arm_n = .N), lapply(.SD, function(x) round(mean(x, na.rm = TRUE), 3))), by = group, .SDcols = primary]
+
+eff_main <- effects_table(primary, an)
+eff_main
+```
+
+```{r q1-robust}
+# Robustness: (a) covariate-adjusted (Lin) estimator, (b) randomization inference, (c) rank-based test
+adj_covs <- c("age_18_24", "bachelors_plus", "gender_male", "ai_familiarity")   # rare categories omitted to keep the model stable
+eff_adj <- effects_table(primary, an, covs = adj_covs)
+eff_adj
+
+ri <- rbindlist(lapply(primary, ri_test, data = an))
+ri
+
+data.table(outcome = primary,
+           kruskal_p = sapply(primary, function(y) kruskal.test(an[[y]] ~ an$group)$p.value))
+```
+
+```{r q1-plot}
+plot_outcome <- function(y, data) {
+  s <- data[!is.na(get(y)), mean_ci(get(y)), by = group]
+  ggplot(s, aes(group, mean, colour = group)) +
+    geom_pointrange(aes(ymin = lo, ymax = hi)) +
+    scale_colour_manual(values = group_cols, guide = "none") +
+    labs(x = NULL, y = y, title = y)
+}
+
+p <- wrap_plots(lapply(primary, plot_outcome, data = an), nrow = 2)
+outcomes_plots <- wrap_plots(lapply(primary, plot_outcome, data = an), nrow = 2)
+
+outcomes_plots
+
+ggsave("outcomes.png", outcomes_plots, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+```{r q1-secondary}
+# Secondary outcomes (not adjusted with the primary family)
+secondary <- c("helpful_switch_rate", "harmful_switch_rate", "accuracy_gain", "initial_accuracy",
+               "hint_influence", "hint_accuracy", "hint_credibility")
+effects_table(secondary, an)
+```
+
+```{r q1-pp}
+# Per-protocol / CACE: instrument "recalled the assigned source" with random assignment (AER::ivreg).
+# Caveat: exclusion restriction (assignment affects outcomes only via exposure/recall) is a strong assumption.
+cace <- function(y, arm) {
+  d <- an[group %in% c("Control", arm) & !is.na(get(y)) & !is.na(source_check_pass)]
+  d[, `:=`(yy = get(y), z = as.numeric(group == arm), recalled = as.numeric(group == arm & source_check_pass))]
+  fit <- ivreg(yy ~ recalled | z, data = d)
+  ct <- coeftest(fit, vcov = vcovHC(fit, type = "HC1"))
+  data.table(outcome = y, arm = arm, n = nrow(d), first_stage = mean(d[z == 1, recalled]),
+             cace = ct["recalled", 1], se = ct["recalled", 2], p = ct["recalled", 4])
+}
+rbindlist(lapply(primary, function(y) rbindlist(lapply(c("Crowd", "AI"), function(a) cace(y, a)))))
+```
+
+## 1.1 Moderators and explained variance
+
+```{r q1-moderation}
+moderators <- c("ai_familiarity", "ai_trust", "crowd_trust", "trust_diff",
+                "age_18_24", "bachelors_plus", "gender_male", "hispanic")
+
+mod_test <- function(y, mod, data) {
+  d <- copy(data)[, `:=`(yy = get(y), m = as.numeric(get(mod)))][!is.na(yy) & !is.na(m)]
+  d[, m := m - mean(m)]
+  fit <- lm(yy ~ group * m, d)
+  data.table(outcome = y, moderator = mod, n = nrow(d), p_interaction = wald_p(fit, ":m$"),
+             int_Crowd = coef(fit)[["groupCrowd:m"]], int_AI = coef(fit)[["groupAI:m"]])
+}
+mods <- rbindlist(lapply(primary, function(y) rbindlist(lapply(moderators, mod_test, y = y, data = an))))
+mods[, p_holm_within_outcome := p.adjust(p_interaction, "holm"), by = outcome]
+mods[order(p_interaction)]
+```
+
+```{r q1-r2}
+# Does adding covariates explain variance beyond treatment? (same complete-case sample across models)
+demo <- c("age_18_24", "bachelors_plus", "gender_male", "gender_other", "hispanic")
+aiuse <- c("ai_familiarity", "ai_trust", "crowd_trust")
+r2_table <- rbindlist(lapply(primary, function(y) {
+  d <- an[complete.cases(an[, c(y, demo, aiuse), with = FALSE])][, yy := get(y)]
+  fm <- function(x) lm(as.formula(paste("yy ~ group", if (length(x)) paste("+", paste(x, collapse = " + ")))), d)
+  m0 <- fm(NULL)
+  m1 <- fm(demo)
+  m2 <- fm(aiuse)
+  m3 <- fm(c(demo, aiuse))
+  
+  data.table(outcome = y, n = nrow(d),
+             adjR2_group = summary(m0)$adj.r.squared, adjR2_demo = summary(m1)$adj.r.squared,
+             adjR2_ai_use_trust = summary(m2)$adj.r.squared, adjR2_full = summary(m3)$adj.r.squared,
+             p_ai_use_trust_vs_group = anova(m0, m2)$`Pr(>F)`[2], p_demo_vs_group = anova(m0, m1)$`Pr(>F)`[2])
+}))
+r2_table
+
+# Coefficients (HC2) of the full model for one outcome of interest
+y_focus <- "switch_rate"
+full <- lm(as.formula(paste(y_focus, "~ group +", paste(c(demo, aiuse), collapse = " + "))), an)
+coeftest(full, vcov = hc2)
+```
+
+```{r q1-moderation-plot}
+ggplot(an[!is.na(ai_familiarity)], aes(ai_familiarity, switch_rate, colour = group, fill = group)) +
+  geom_jitter(width = .1, height = 0, alpha = .4) +
+  geom_smooth(method = "lm", alpha = .15) +
+  scale_colour_manual(values = group_cols) + scale_fill_manual(values = group_cols) +
+  labs(x = "AI use (0 = never ... 4 = daily)", y = "Switch rate (given disagreement)",
+       title = "Switch rate by AI use and arm")
+```
+
+# 2. Question-level effects (wrong hints)
+
+Wrong-hint questions are S5, G2, G4, H2, H5, C2, C5 (marked `*`). Position-based tests assume the fixed
+order S -> G -> H -> C, so S5 and G2 are the first and second wrong hints.
+
+```{r q2-prep}
+wrong_qs <- adt[hint_wrong == TRUE, unique(qid)]
+qmap <- unique(adt[, .(qid, qpos, hint_wrong)])[order(qpos)]
+qmap[, qlab := factor(fifelse(hint_wrong, paste0(qid, "*"), qid), levels = fifelse(hint_wrong, paste0(qid, "*"), qid))]
+qmap[, wrong_rank := cumsum(hint_wrong) * hint_wrong]            # 1 = first wrong hint, 2 = second, ...
+adt <- merge(adt[, !c("qpos")], qmap[, .(qid, qpos, qlab, wrong_rank)], by = "qid", sort = FALSE)
+shade <- qmap[hint_wrong == TRUE, .(xmin = qpos - .5, xmax = qpos + .5)]
+x_scale <- scale_x_continuous(breaks = qmap$qpos, labels = as.character(qmap$qlab), expand = c(0.01, 0.01))
+```
+
+
+```{r q2-line, fig.height = 4}
+pd <- position_dodge(width = 0.25)
+
+q_conf <- adt[paired == TRUE & !is.na(confidence_change),
+              mean_ci(confidence_change),
+              by = .(qpos, qlab, group)]
+
+p_conf <- ggplot(q_conf, aes(qpos, mean, color = group, group = group)) +
+  geom_rect(data = shade,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = "firebrick", alpha = .08) +
+  geom_hline(yintercept = 0, linewidth = .3) +
+  geom_line(linewidth = .8, position = pd) +
+  geom_point(size = 2, position = pd) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = .15, position = pd) +
+  scale_color_manual(values = group_cols) + x_scale +
+  labs(x = "Question (* = hint was wrong)",
+       y = "Mean confidence change (95% CI)",
+       color = NULL,
+       title = "Confidence change after the hint, by question and arm")
+
+
+q_sw <- adt[disagreed == TRUE,
+            .(k = sum(switched_to_hint, na.rm = TRUE), n = .N),
+            by = .(qpos, qlab, group)]
+
+q_sw[, c("p", "lo", "hi") := wilson(k, n)]
+
+p_sw <- ggplot(q_sw, aes(qpos, p, color = group, group = group)) +
+  geom_rect(data = shade,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = "firebrick", alpha = .08) +
+  geom_line(linewidth = .8, position = pd) +
+  geom_point(size = 2, position = pd) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = .15, position = pd) +
+  scale_color_manual(values = group_cols) + x_scale +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "Question (* = hint was wrong)",
+       y = "Share switching to hint (Wilson 95% CI)",
+       color = NULL,
+       title = "Switching to the hint when the first answer disagreed")
+
+p_conf
+p_sw
+
+ggsave("confidence_change_per_question.png", p_conf, width = 10, height = 5)
+ggsave("switching_to_hint_per_question.png", p_sw, width = 10, height = 5)
+```
+
+
+```{r q2-variance}
+# Does the *spread* of confidence changes differ by arm? Brown-Forsythe (Levene, median-centred)
+bf_p <- function(y, g) { 
+  z <- abs(y - ave(y, g, FUN = median))
+  anova(lm(z ~ g))$`Pr(>F)`[1] 
+}
+
+q_var <- adt[paired == TRUE & !is.na(confidence_change),
+             .(n = .N, sd_Control = sd(confidence_change[group == "Control"]),
+               sd_Crowd = sd(confidence_change[group == "Crowd"]), sd_AI = sd(confidence_change[group == "AI"]),
+               p_bf = bf_p(confidence_change, group)), by = .(qpos, qlab)][order(qpos)]
+q_var[, p_holm := p.adjust(p_bf, "holm")]
+q_var
+
+# Overall (trial level, pooled) and participant-level spread of mean confidence change
+d_all <- adt[paired == TRUE & !is.na(confidence_change)]
+c(trial_level_bf_p = bf_p(d_all$confidence_change, d_all$group),
+  participant_level_bf_p = bf_p(an$confidence_change[!is.na(an$confidence_change)], an$group[!is.na(an$confidence_change)]))
+
+p_sd <- melt(q_var, id.vars = c("qpos", "qlab"), measure.vars = c("sd_Control", "sd_Crowd", "sd_AI"),
+             variable.name = "group", value.name = "sd")[, group := sub("sd_", "", group)]
+ggplot(p_sd, aes(qpos, sd, colour = group, group = group)) +
+  geom_rect(data = shade, aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf), inherit.aes = FALSE,
+            fill = "firebrick", alpha = .08) +
+  geom_line() + geom_point() + scale_colour_manual(values = group_cols) + x_scale +
+  labs(x = "Question (* = hint was wrong)", y = "SD of confidence change", colour = NULL,
+       title = "Spread of confidence change by question and arm")
+```
+```{r q2-models-TEST}
+library(stargazer)
+# HELPER FUNCTION: Trial-level regression with participant-clustered SEs
+fit_cl <- function(formula, d) {
+  d <- d[complete.cases(d[, all.vars(formula), with = FALSE])]
+  fit <- lm(formula, d)
+  vc <- vcovCL(fit, cluster = d$participant_id, type = "HC2")
+  list(fit = fit, vcov = vc, ct = coeftest(fit, vcov = vc), n = nrow(d), clusters = uniqueN(d$participant_id))
+}
+out_type <- "text"   # "text" for the console; "html" (with chunk option results = 'asis') for knitting
+
+# ---- Prep: numeric copies so coefficient names are clean (adt itself is untouched) ----
+covs <- c("age_18_24", "bachelors_plus", "gender_male", "ai_familiarity")
+cov_labels <- c("Age 18-24", "Bachelor's+", "Male", "AI use (0-4)")
+
+st <- copy(adt)
+st[, `:=`(wrong        = as.numeric(hint_wrong),
+          first2       = as.numeric(wrong_rank %in% 1:2),
+          switched_num = as.numeric(switched_to_hint),
+          follow_hint  = as.numeric(final_matches_hint),
+          final_ok     = as.numeric(final_correct))]
+st[, (covs) := lapply(.SD, as.numeric), .SDcols = covs]
+
+# Participant-clustered SEs / p-values from the fit_cl() fits
+get_se <- function(m) lapply(m, function(x) sqrt(diag(x$vcov)))
+get_p  <- function(m) lapply(m, function(x) x$ct[, 4])
+extra  <- function(m) list(c("Participants (clusters)", sapply(m, `[[`, "clusters")))
+note   <- "Participant-clustered HC2 standard errors in parentheses. Reference: Control arm (and correct hint where a wrong-hint term is included)."
+
+# =============================================================================
+# VERSION 1: one column per outcome, identical right-hand side (+ covariates)
+# =============================================================================
+rhs1 <- paste(c("group * wrong", covs), collapse = " + ")
+samples1 <- list(confidence_change = st[paired == TRUE],
+                 switched_num      = st[disagreed == TRUE],   # switching only defined on disagreement trials
+                 follow_hint       = st[paired == TRUE],
+                 final_ok          = st[paired == TRUE])
+v1 <- lapply(names(samples1), function(y) fit_cl(as.formula(paste(y, "~", rhs1)), samples1[[y]]))
+
+ord1 <- c("^groupCrowd$", "^groupAI$", "^wrong$", "^groupCrowd:wrong$", "^groupAI:wrong$", paste0("^", covs, "$"))
+lab1 <- c("Crowd", "AI", "Wrong hint", "Crowd x Wrong hint", "AI x Wrong hint", cov_labels)
+
+stargazer(lapply(v1, `[[`, "fit"), se = get_se(v1), p = get_p(v1), type = out_type,
+          title = "Version 1: same specification, different outcomes",
+          column.labels = c("Confidence change", "Switched to hint", "Ended on hint", "Final correct"),
+          dep.var.labels.include = FALSE, order = ord1, covariate.labels = lab1,
+          keep.stat = c("n", "rsq"), add.lines = extra(v1), notes = note)
+
+
+
+# =============================================================================
+# VERSION 2: one column per model specification, one outcome (change y2 / d2 to swap it)
+# Switch Rate
+# =============================================================================
+y2 <- "switched_num"
+d2 <- st[disagreed == TRUE]                      # for switched_num use st[disagreed == TRUE]
+d2 <- d2[complete.cases(d2[, ..covs])]        # same sample in every column, so the models are comparable
+cov_str <- paste(covs, collapse = " + ")
+specs <- c(
+  "(1) Group"                     = "group",
+  "(2) Group x Wrong hint"        = "group * wrong",
+  "(3) + Covariates"              = paste("group * wrong +", cov_str),
+  "(4) + Question position"       = paste("group * wrong + qpos +", cov_str),
+  "(5) + Initial confidence"      = paste("group * wrong + qpos + confidence_before +", cov_str)
+)
+v2 <- lapply(specs, function(r) fit_cl(as.formula(paste(y2, "~", r)), d2))
+
+ord2 <- c("^groupCrowd$", "^groupAI$", "^wrong$", "^groupCrowd:wrong$", "^groupAI:wrong$",
+          "^qpos$", "^confidence_before$",
+          paste0("^", covs, "$"))
+lab2 <- c("Crowd", "AI", "Wrong hint", "Crowd x Wrong hint", "AI x Wrong hint",
+          "Question position", "Initial confidence", cov_labels)
+
+# A coefficient is blank in any column whose model does not include it
+stargazer(lapply(v2, `[[`, "fit"), se = get_se(v2), p = get_p(v2), type = out_type,
+          title = paste("Version 2: model specifications for", y2),
+          column.labels = names(specs), dep.var.labels = "Switch Rate to Hint from Pre- to Post-Hint Question", 
+          dep.var.labels.include = TRUE, model.numbers = FALSE,
+          order = ord2, covariate.labels = lab2, keep.stat = c("n", "rsq"),
+          add.lines = extra(v2), notes = note)
+
+
+
+
+
+# =============================================================================
+# VERSION 2: one column per model specification, one outcome (change y2 / d2 to swap it)
+# Confidence Change
+# =============================================================================
+y2 <- "confidence_change"
+d2 <- st[paired == TRUE]                      # for switched_num use st[disagreed == TRUE]
+d2 <- d2[complete.cases(d2[, ..covs])]        # same sample in every column, so the models are comparable
+cov_str <- paste(covs, collapse = " + ")
+specs <- c(
+  "(1) Group"                     = "group",
+  "(2) Group x Wrong hint"        = "group * wrong",
+  "(3) + Covariates"              = paste("group * wrong +", cov_str),
+  "(4) + Question position"       = paste("group * wrong + qpos +", cov_str),
+  "(5) + Initial confidence"      = paste("group * wrong + qpos + confidence_before +", cov_str)
+)
+v2 <- lapply(specs, function(r) fit_cl(as.formula(paste(y2, "~", r)), d2))
+
+ord2 <- c("^groupCrowd$", "^groupAI$", "^wrong$", "^groupCrowd:wrong$", "^groupAI:wrong$",
+          "^qpos$", "^confidence_before$",
+          paste0("^", covs, "$"))
+lab2 <- c("Crowd", "AI", "Wrong hint", "Crowd x Wrong hint", "AI x Wrong hint",
+          "Question position", "Initial confidence", cov_labels)
+
+# A coefficient is blank in any column whose model does not include it
+stargazer(lapply(v2, `[[`, "fit"), se = get_se(v2), p = get_p(v2), type = out_type,
+          title = paste("Version 2: model specifications for", y2),
+          column.labels = names(specs), 
+          dep.var.labels = "Confidence Change from Pre- to Post-Hint Question", dep.var.labels.include = TRUE, model.numbers = FALSE,
+          order = ord2, covariate.labels = lab2, keep.stat = c("n", "rsq"),
+          add.lines = extra(v2), notes = note)
+```
+
+
+
+
+```{r q2-models}
+# HELPER FUNCTION: Trial-level regression with participant-clustered SEs
+fit_cl <- function(formula, d) {
+  d <- d[complete.cases(d[, all.vars(formula), with = FALSE])]
+  fit <- lm(formula, d)
+  vc <- vcovCL(fit, cluster = d$participant_id, type = "HC2")
+  list(fit = fit, vcov = vc, ct = coeftest(fit, vcov = vc), n = nrow(d), clusters = uniqueN(d$participant_id))
+}
+
+# Trial-level LPM / OLS with participant-clustered HC2 SEs.
+# (a) Confidence change: does a wrong hint change it, and does that differ by source?
+print('Dependent Variable: Confidence Change')
+m_conf <- fit_cl(confidence_change ~ group * hint_wrong, adt[paired == TRUE])
+m_conf$ct
+
+# (b) Switching to the hint on disagreement trials
+print('Switch Rate')
+m_sw <- fit_cl(switched_to_hint ~ group * hint_wrong, adt[disagreed == TRUE] [, switched_to_hint := as.numeric(switched_to_hint)])
+m_sw$ct
+
+# (c) Discernment: does the source change how often people end on the hint when it is right vs wrong?
+adt[, final_matches_hint_num := as.numeric(final_matches_hint)]
+m_disc <- fit_cl(final_matches_hint_num ~ group * hint_wrong, adt[paired == TRUE])
+m_disc$ct
+
+# (d) The first two wrong hints vs the later ones (wrong-hint trials only)
+adt[, first_two_wrong := wrong_rank %in% 1:2]
+wrong_tr <- adt[hint_wrong == TRUE & paired == TRUE]
+list(confidence = fit_cl(confidence_change ~ group * first_two_wrong, wrong_tr)$ct,
+     followed_wrong_hint = fit_cl(final_matches_hint_num ~ group * first_two_wrong, wrong_tr)$ct)
+
+# (e) Trust updating: on correct-hint trials, do people switch less after they have seen a wrong hint?
+first_wrong_pos <- qmap[hint_wrong == TRUE, min(qpos)]
+adt[, after_first_wrong := qpos > first_wrong_pos]
+m_trust <- fit_cl(sw ~ group * after_first_wrong,
+                  adt[hint_wrong == FALSE & disagreed == TRUE][, sw := as.numeric(switched_to_hint)])
+m_trust$ct
+
+# (f) Deference vs. initial confidence: do unsure people defer more, and does it depend on the source?
+m_cdef <- fit_cl(sw ~ group * conf_c, adt[disagreed == TRUE][, `:=`(sw = as.numeric(switched_to_hint),
+                                                                   conf_c = confidence_before - 5)])
+m_cdef$ct
+```
+
+# 3. Heterogeneity and attrition
+
+## 3.1 Heterogeneous treatment effects
+
+Subgroup effects are exploratory (n of about 40 per arm overall, so much less per subgroup); interpret with the
+interaction tests in section 1.1 and treat as hypothesis-generating.
+
+```{r q3-het}
+an[, `:=`(
+  sg_ai_use   = fifelse(ai_familiarity >= 3, "AI use weekly+", "AI use < weekly"),
+  sg_ai_trust = fifelse(ai_trust >= median(ai_trust, na.rm = TRUE), "AI trust: high", "AI trust: low"),
+  sg_crowd_trust = fifelse(crowd_trust >= median(crowd_trust, na.rm = TRUE), "Crowd trust: high", "Crowd trust: low"),
+  sg_age      = fifelse(age_18_24, "Age 18-24", "Age 25+"),
+  sg_edu      = fifelse(bachelors_plus, "Bachelor's+", "< Bachelor's"),
+  sg_gender   = fifelse(gender_male, "Male", "Not male"),
+  sg_hisp     = fifelse(hispanic, "Hispanic/Latino", "Not Hispanic/Latino")
+)]
+sg_vars <- grep("^sg_", names(an), value = TRUE)
+
+het_effects <- function(y, min_n = 6) {
+  rbindlist(lapply(sg_vars, function(v) rbindlist(lapply(na.omit(unique(an[[v]])), function(lev) {
+    d <- an[get(v) == lev & !is.na(get(y))]
+    if (d[, uniqueN(group)] < 3 || d[, min(.N), by = group][, min(V1)] < min_n) return(NULL)
+    fit <- lm(as.formula(paste(y, "~ group")), d)
+    contrast_table(fit)[contrast %in% c("Crowd - Control", "AI - Control"), .(subgroup = lev, domain = v, contrast, estimate, ci_low, ci_high, n = nrow(d))]
+  }))))
+}
+forest <- function(y) {
+  h <- het_effects(y)
+  ov <- contrast_table(lm(as.formula(paste(y, "~ group")), an))[contrast %in% c("Crowd - Control", "AI - Control")]
+  ov[, `:=`(subgroup = "Overall", domain = "overall")]
+  h <- rbind(ov[, .(subgroup, domain, contrast, estimate, ci_low, ci_high, n = nrow(an))], h)
+  ggplot(h, aes(estimate, subgroup, colour = contrast)) +
+    geom_vline(xintercept = 0, linetype = 2) +
+    geom_pointrange(aes(xmin = ci_low, xmax = ci_high), position = position_dodge(.5)) +
+    facet_grid(domain ~ ., scales = "free_y", space = "free_y") +
+    scale_colour_manual(values = c("Crowd - Control" = group_cols[["Crowd"]], "AI - Control" = group_cols[["AI"]])) +
+    labs(x = "Effect vs Control (95% CI)", y = NULL, colour = NULL, title = y) +
+    theme(strip.text.y = element_blank())
+}
+hte_checks <- (forest("switch_rate") | forest("final_accuracy")) + plot_layout(guides = "collect")
+
+hte_checks
+
+ggsave("hte_checks.png", hte_checks, width = 8, height = 5, units = "in", dpi = 300)
+```
+
+## 3.2 Attrition
+
+```{r q3-attrition}
+# Attrition by arm (assignment precedes dropout, so this is a valid arm comparison)
+attr_tab <- pdt[, .(randomized = .N, finished = sum(finished), dropped = sum(!finished),
+                    dropout_rate = mean(!finished), median_progress_dropouts = median(progress[!finished])), by = group]
+attr_tab
+fisher.test(table(pdt$group, pdt$finished))
+coeftest(glm(!finished ~ group, binomial, pdt))
+
+# Where do people leave? Last question with a recorded first answer
+last_q <- dt[, .(last_q = max(c(0L, qpos[!is.na(initial)]))), by = participant_id]
+att <- merge(pdt[, .(participant_id, group, finished, progress)], last_q, by = "participant_id")
+
+retention <- rbindlist(lapply(0:20, function(k) att[, .(q = k, retained = mean(last_q >= k)), by = group]))
+p_ret <- ggplot(retention, aes(q, retained, colour = group)) +
+  geom_step() + scale_colour_manual(values = group_cols) +
+  scale_x_continuous(breaks = seq(0, 20, 5), labels = c("Start", 5, 10, 15, 20)) +
+  geom_vline(xintercept = first_wrong_pos, linetype = 3) +
+  labs(x = "Question reached (dotted = first wrong hint, S5)", y = "Share of randomized still in survey",
+       title = "Retention through the quiz")
+
+# Timeouts / blank answers among finishers (timer too short or screens too hard?)
+to_q <- dt[finished == TRUE, .(miss_initial = mean(is.na(initial)), miss_final = mean(is.na(final))), by = .(qpos, qid, group)]
+p_to <- ggplot(to_q, aes(qpos, miss_final, colour = group)) +
+  geom_line() + geom_point() + scale_colour_manual(values = group_cols) +
+  scale_x_continuous(breaks = 1:20, labels = trial_ids) +
+  labs(x = NULL, y = "Share blank after hint (30s timer)", title = "Post-hint non-responses among finishers") +
+  theme(axis.text.x = element_text(angle = 90, vjust = .5))
+p_ret
+p_to
+
+# Differential timeouts by arm and by wrong vs. right hints
+dt[finished == TRUE, blank_final := as.numeric(is.na(final))]
+fit_cl(blank_final ~ group * hint_wrong, dt[finished == TRUE])$ct
+```
+
+## 3.3 Sensitivity of the primary results to sample definition
+
+```{r sensitivity}
+samples <- list(
+  `ITT, no look-ups/minors (primary)` = an,
+  `All finishers` = pdt[finished == TRUE],
+  `Finishers who recalled their source` = an[source_check_pass == TRUE]
+)
+rbindlist(lapply(names(samples), function(s)
+  effects_table(primary, samples[[s]])[, sample := s]))[, .(sample, outcome, contrast, estimate, p, p_holm, n)]
+```
+
+# 4. Notes
+
+* All tests are two-sided. Pairwise p-values use HC2-robust SEs; trial-level models cluster by participant.
+* Primary family = 4 outcomes (Holm). Moderator, subgroup, secondary and per-question results are exploratory.
+* Trust measures were collected after the quiz and can be affected by treatment; check the balance table before
+  interpreting trust moderation.
+* Question-position analyses assume a fixed question order, as the survey was implemented with a fixed question order.
