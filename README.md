@@ -1,4 +1,4 @@
-# [Project title]: Does the Source Label Change How People Follow Advice?
+# Project Title: Does the Source Label Change How People Follow Advice?
 
 Final project for DATASCI 241 (Experiments and Causal Inference). We ran a randomized online experiment testing whether labeling a hint as coming from **AI**, a **crowd**, or **no source** (control) changes how much people defer to it, and whether that deference helps or hurts accuracy.
 
