@@ -15,6 +15,7 @@ The Qualtrics export has two header rows beneath the column names (question text
 read, which also avoids the duplicated/mislabeled timing columns (e.g. `C3_time_*`).
 
 ```{r read}
+# The survey data has been cleaned of PII
 survey_file <- "data/w241_final_data.csv"
 keys_file   <- "data/keys_and_questions.csv"
 
@@ -339,6 +340,6 @@ pdt[finished == TRUE, .(n = .N,
 ```
 
 ```{r save}
-saveRDS(dt,  "dt.rds")    # trial level (participant x question)
-saveRDS(pdt, "pdt.rds")   # participant level
+saveRDS(dt,  "data/clean_data_questions_x_participant.rds")    # trial level (participant x question)
+saveRDS(pdt, "data/clean_data_participants.rds")   # participant level
 ```
